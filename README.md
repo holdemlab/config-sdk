@@ -58,6 +58,19 @@ client, err := configsdk.NewFromEnv()
 
 Reads `CONFIG_SERVICE_HOST`, `CONFIG_SERVICE_TOKEN`, `CONFIG_SERVICE_KEY` (each may instead be given as `CONFIG_SERVICE_TOKEN_FILE` / `CONFIG_SERVICE_KEY_FILE`, a path to a file such as a Docker/Kubernetes secret; setting both a variable and its `_FILE` variant is an error, and trailing newlines in the file are stripped), and optionally `CONFIG_SERVICE_ALLOW_INSECURE_HTTP` (`true`/`1` permits a plain-http, non-loopback host) and `CONFIG_SERVICE_ENVIRONMENT`.
 
+To customize the options first, use `OptionsFromEnv` and pass the result to `New`:
+
+```go
+opts, err := configsdk.OptionsFromEnv()
+if err != nil {
+    log.Fatal(err)
+}
+opts.Logger = slog.Default()
+client, err := configsdk.New(opts)
+```
+
+`EnvOrFile(name)` is exported too, for reading your own `VAR` / `VAR_FILE` secrets the same way.
+
 ## Environments
 
 Set `Options.Environment` (or `CONFIG_SERVICE_ENVIRONMENT`) to select the config environment for every call; it is sent as the `env` query parameter. Empty means the service default (`default`). `GetOptions.Environment` overrides it per call. A name that exists only in another environment returns `ErrNotFound`. `Watch` delivers only events of the client environment; use one client per environment.
@@ -150,6 +163,8 @@ data, err = client.GetFormattedWithOptions(ctx, "my-service", configsdk.FormatJS
 |----------|-------------|
 | `New(opts Options) (*Client, error)` | Create client with explicit options |
 | `NewFromEnv() (*Client, error)` | Create client from environment variables |
+| `OptionsFromEnv() (Options, error)` | Options from environment variables (customize, then pass to `New`) |
+| `EnvOrFile(name string) (string, error)` | Value of `name`, or contents of the file in `name_FILE` |
 
 ### Configuration Retrieval
 

@@ -133,37 +133,57 @@ func (c *Client) Close() error {
 	return nil
 }
 
-// NewFromEnv creates a new Client using environment variables:
+// NewFromEnv creates a new Client from the environment variables read by
+// OptionsFromEnv; it is OptionsFromEnv followed by New.
+func NewFromEnv() (*Client, error) {
+	opts, err := OptionsFromEnv()
+	if err != nil {
+		return nil, err
+	}
+	return New(opts)
+}
+
+// OptionsFromEnv returns Options filled from environment variables:
 //   - CONFIG_SERVICE_HOST
 //   - CONFIG_SERVICE_TOKEN or CONFIG_SERVICE_TOKEN_FILE (path to a file with the token)
 //   - CONFIG_SERVICE_KEY or CONFIG_SERVICE_KEY_FILE (path to a file with the key)
-//   - CONFIG_SERVICE_ALLOW_INSECURE_HTTP (optional, boolean; permits plain-http non-loopback hosts)
+//   - CONFIG_SERVICE_ALLOW_INSECURE_HTTP (optional, boolean; permits plain-http non-loopback hosts; an invalid value means false)
 //   - CONFIG_SERVICE_ENVIRONMENT (optional; config environment, empty = service default)
 //
-// Setting both a variable and its _FILE variant is an error. File contents
-// have trailing CR/LF removed.
-func NewFromEnv() (*Client, error) {
-	token, err := envOrFile("CONFIG_SERVICE_TOKEN")
+// The token and the key are read with EnvOrFile. Nothing is validated here:
+// set any other fields (Logger, timeouts, callbacks) and pass the result to
+// New, which validates it. On error the returned Options is the zero value.
+func OptionsFromEnv() (Options, error) {
+	token, err := EnvOrFile("CONFIG_SERVICE_TOKEN")
 	if err != nil {
-		return nil, err
+		return Options{}, err
 	}
-	key, err := envOrFile("CONFIG_SERVICE_KEY")
+	key, err := EnvOrFile("CONFIG_SERVICE_KEY")
 	if err != nil {
-		return nil, err
+		return Options{}, err
 	}
 	allowHTTP, _ := strconv.ParseBool(os.Getenv("CONFIG_SERVICE_ALLOW_INSECURE_HTTP"))
-	return New(Options{
+	return Options{
 		AllowInsecureHTTP: allowHTTP,
 		Host:              os.Getenv("CONFIG_SERVICE_HOST"),
 		ServiceToken:      token,
 		EncryptionKey:     key,
 		Environment:       os.Getenv("CONFIG_SERVICE_ENVIRONMENT"),
-	})
+	}, nil
 }
 
-// envOrFile returns the value of the environment variable name, or, when
-// name+"_FILE" is set, the contents of that file with trailing CR/LF removed.
-func envOrFile(name string) (string, error) {
+// EnvOrFile returns the value of the environment variable name, or, when the
+// variable name+"_FILE" is set, the contents of the file it points to (for
+// example a Docker or Kubernetes secret). A variable is "set" when it is
+// non-empty.
+//
+// Setting both name and name+"_FILE" is an error and the file is not read.
+// Trailing CR/LF is removed from file contents (nothing else is trimmed); a
+// file that is empty after that is an error. The value of name itself is
+// returned as is. When neither is set, EnvOrFile returns "" and a nil error.
+// A file read error wraps the underlying error (errors.Is works). Errors never
+// contain the value or the file contents.
+func EnvOrFile(name string) (string, error) {
 	val, path := os.Getenv(name), os.Getenv(name+"_FILE")
 	if val != "" && path != "" {
 		return "", errors.New("configsdk: " + name + " and " + name + "_FILE are mutually exclusive")

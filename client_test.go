@@ -5,10 +5,13 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"io"
 	"io/fs"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -356,7 +359,7 @@ func TestEnvOrFile(t *testing.T) {
 				path = writeSecretFile(t, *tt.file)
 			}
 			t.Setenv(name+"_FILE", path)
-			got, err := envOrFile(name)
+			got, err := EnvOrFile(name)
 			if tt.wantErr != "" {
 				if err == nil || err.Error() != tt.wantErr {
 					t.Fatalf("err = %v, want %q", err, tt.wantErr)
@@ -379,7 +382,7 @@ func TestEnvOrFile_Errors(t *testing.T) {
 	t.Run("missing file", func(t *testing.T) {
 		t.Setenv(name, "")
 		t.Setenv(name+"_FILE", missing)
-		_, err := envOrFile(name)
+		_, err := EnvOrFile(name)
 		if !errors.Is(err, fs.ErrNotExist) {
 			t.Fatalf("err = %v, want fs.ErrNotExist", err)
 		}
@@ -390,7 +393,7 @@ func TestEnvOrFile_Errors(t *testing.T) {
 	t.Run("directory", func(t *testing.T) {
 		t.Setenv(name, "")
 		t.Setenv(name+"_FILE", t.TempDir())
-		_, err := envOrFile(name)
+		_, err := EnvOrFile(name)
 		if err == nil || !strings.HasPrefix(err.Error(), "configsdk: read "+name+"_FILE: ") {
 			t.Fatalf("err = %v", err)
 		}
@@ -398,7 +401,7 @@ func TestEnvOrFile_Errors(t *testing.T) {
 	t.Run("both set, file not read, no leak", func(t *testing.T) {
 		t.Setenv(name, "super-secret-value")
 		t.Setenv(name+"_FILE", missing)
-		_, err := envOrFile(name)
+		_, err := EnvOrFile(name)
 		want := "configsdk: " + name + " and " + name + "_FILE are mutually exclusive"
 		if err == nil || err.Error() != want {
 			t.Fatalf("err = %v, want %q", err, want)
@@ -482,6 +485,94 @@ func TestNewFromEnv_FileSecrets(t *testing.T) {
 		_, err := NewFromEnv()
 		if err == nil || strings.Contains(err.Error(), marker) {
 			t.Fatalf("err = %v", err)
+		}
+	})
+}
+
+// setOptionsEnv sets all seven variables read by OptionsFromEnv.
+func setOptionsEnv(t *testing.T, host, token, tokenFile, key, keyFile, allowHTTP, environment string) {
+	t.Helper()
+	setSecretEnv(t, token, tokenFile, key, keyFile)
+	t.Setenv("CONFIG_SERVICE_HOST", host)
+	t.Setenv("CONFIG_SERVICE_ALLOW_INSECURE_HTTP", allowHTTP)
+	t.Setenv("CONFIG_SERVICE_ENVIRONMENT", environment)
+}
+
+func TestOptionsFromEnv(t *testing.T) {
+	t.Run("all fields, no normalisation", func(t *testing.T) {
+		setOptionsEnv(t, "https://config.example.com/", "", writeSecretFile(t, "file-token\n"), testKeyHex, "", "true", "staging")
+		got, err := OptionsFromEnv()
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := Options{
+			Host: "https://config.example.com/", ServiceToken: "file-token", EncryptionKey: testKeyHex,
+			AllowInsecureHTTP: true, Environment: "staging",
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("got %+v, want %+v", got, want)
+		}
+	})
+	t.Run("all empty is zero Options without error", func(t *testing.T) {
+		setOptionsEnv(t, "", "", "", "", "", "", "")
+		got, err := OptionsFromEnv()
+		if err != nil || !reflect.DeepEqual(got, Options{}) {
+			t.Errorf("got %+v, %v", got, err)
+		}
+	})
+	t.Run("invalid ALLOW_INSECURE_HTTP is false", func(t *testing.T) {
+		setOptionsEnv(t, "", "", "", "", "", "notabool", "")
+		got, err := OptionsFromEnv()
+		if err != nil || got.AllowInsecureHTTP {
+			t.Errorf("got %+v, %v", got, err)
+		}
+	})
+}
+
+func TestOptionsFromEnv_ModifyAndNew(t *testing.T) {
+	setOptionsEnv(t, "https://config.example.com", "env-token", "", testKeyHex, "", "", "")
+	opts, err := OptionsFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts.RequestTimeout = 42 * time.Second
+	opts.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	c, err := New(opts)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if c.requestTimeout != 42*time.Second {
+		t.Errorf("requestTimeout = %v", c.requestTimeout)
+	}
+	if c.logger != opts.Logger {
+		t.Error("logger not applied")
+	}
+	if c.serviceToken != "env-token" {
+		t.Errorf("serviceToken = %q", c.serviceToken)
+	}
+}
+
+func TestOptionsFromEnv_Errors(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "nope")
+	t.Run("token error wins over key error, even with empty host", func(t *testing.T) {
+		setOptionsEnv(t, "", "env-token", writeSecretFile(t, "x"), "", missing, "", "")
+		got, err := OptionsFromEnv()
+		const want = "configsdk: CONFIG_SERVICE_TOKEN and CONFIG_SERVICE_TOKEN_FILE are mutually exclusive"
+		if err == nil || err.Error() != want {
+			t.Errorf("err = %v, want %q", err, want)
+		}
+		if !reflect.DeepEqual(got, Options{}) {
+			t.Errorf("got %+v, want zero Options", got)
+		}
+	})
+	t.Run("key file read error", func(t *testing.T) {
+		setOptionsEnv(t, "https://config.example.com", "tok", "", "", missing, "true", "staging")
+		got, err := OptionsFromEnv()
+		if !errors.Is(err, fs.ErrNotExist) || !strings.HasPrefix(err.Error(), "configsdk: read CONFIG_SERVICE_KEY_FILE: ") {
+			t.Errorf("err = %v", err)
+		}
+		if !reflect.DeepEqual(got, Options{}) {
+			t.Errorf("got %+v, want zero Options", got)
 		}
 	})
 }
